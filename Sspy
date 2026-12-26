@@ -1,0 +1,771 @@
+-- [[ K-Studio | SSpy Code Runner (Logo 75580503587191 + No Shadow + Clean Corners) ]]
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+local ContentProvider = game:GetService("ContentProvider")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local SAVE_FILE = "KStudio_SSpy_History.json"
+local LOGO_ID = "75580503587191"
+local LOGO_ASSET = "rbxassetid://" .. LOGO_ID
+
+local ACCENT = Color3.fromRGB(0, 140, 255)
+local BG_DARK = Color3.fromRGB(12, 14, 20)
+local BG_PANEL = Color3.fromRGB(18, 22, 32)
+local BG_ITEM = Color3.fromRGB(24, 30, 44)
+local TEXT_MAIN = Color3.fromRGB(235, 240, 255)
+local TEXT_SUB = Color3.fromRGB(145, 160, 185)
+
+local old = PlayerGui:FindFirstChild("KStudioSSpyRunner")
+if old then old:Destroy() end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+
+local autoRun = false
+local runDelay = 0.2
+local history = {}
+local logs = {}
+local excludedInstances = {}
+local excludedNames = {}
+local blockedInstances = {}
+local blockedNames = {}
+local selectedRemote = nil
+local selectedArgs = {}
+local selectedMethod = "FireServer"
+local isDestroyed = false
+local isOpen = false
+
+local function notify(msg)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {
+			Title = "K-Studio Runner",
+			Text = tostring(msg),
+			Duration = 2
+		})
+	end)
+end
+
+local function safeCopy(text)
+	local fn = (type(setclipboard) == "function" and setclipboard)
+		or (type(toclipboard) == "function" and toclipboard)
+	if fn then
+		pcall(fn, tostring(text))
+		notify("คัดลอกแล้ว")
+	else
+		notify("Executor ไม่รองรับการคัดลอก")
+	end
+end
+
+local function loadHistory()
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local okE, exists = pcall(isfile, SAVE_FILE)
+		if okE and exists then
+			local okR, raw = pcall(readfile, SAVE_FILE)
+			if okR and type(raw) == "string" then
+				local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
+				if okD and type(data) == "table" then
+					history = data
+				end
+			end
+		end
+	end
+end
+
+local function saveHistory()
+	if type(writefile) == "function" then
+		local okE, encoded = pcall(function() return HttpService:JSONEncode(history) end)
+		if okE then
+			pcall(writefile, SAVE_FILE, encoded)
+		end
+	end
+end
+
+loadHistory()
+
+local function getRemotePath(inst)
+	if not inst or not inst.Parent then return "nil" end
+	local parts = {}
+	local cur = inst
+	while cur and cur ~= game do
+		local name = cur.Name
+		if name:match("^[%a_][%w_]*$") then
+			table.insert(parts, 1, "." .. name)
+		else
+			table.insert(parts, 1, string.format("[%q]", name))
+		end
+		cur = cur.Parent
+	end
+	return "game" .. table.concat(parts)
+end
+
+local function buildRemoteCode(remote, method, args)
+	if not remote then return "" end
+	local path = getRemotePath(remote)
+	local callMethod = (method == "InvokeServer") and "InvokeServer" or "FireServer"
+	if type(args) == "table" and #args > 0 then
+		local formatted = {}
+		for _, v in ipairs(args) do
+			if typeof(v) == "string" then
+				table.insert(formatted, string.format("%q", v))
+			elseif typeof(v) == "Instance" then
+				table.insert(formatted, getRemotePath(v))
+			elseif typeof(v) == "Vector3" then
+				table.insert(formatted, string.format("Vector3.new(%.3f, %.3f, %.3f)", v.X, v.Y, v.Z))
+			elseif typeof(v) == "CFrame" then
+				table.insert(formatted, string.format("CFrame.new(%.3f, %.3f, %.3f)", v.X, v.Y, v.Z))
+			else
+				table.insert(formatted, tostring(v))
+			end
+		end
+		return string.format("%s:%s(%s)", path, callMethod, table.concat(formatted, ", "))
+	end
+	return string.format("%s:%s()", path, callMethod)
+end
+
+local function runLuauCode(code)
+	if type(code) ~= "string" or code:match("^%s*$") then
+		return false, "โค้ดว่างเปล่า"
+	end
+	local loader = (type(loadstring) == "function" and loadstring) or load
+	local okC, fnOrErr = pcall(loader, code)
+	if not okC or type(fnOrErr) ~= "function" then
+		return false, tostring(fnOrErr)
+	end
+	local okR, runErr = pcall(fnOrErr)
+	if not okR then
+		return false, tostring(runErr)
+	end
+	return true
+end
+
+-- ดัก Remote แบบปลอดภัย
+local inSpyHook = false
+local function isFromGameCaller()
+	if type(checkcaller) == "function" then
+		local ok, fromScript = pcall(checkcaller)
+		if ok then return not fromScript end
+	end
+	return true
+end
+
+local function isExcluded(remote)
+	if not remote then return false end
+	return (excludedInstances[remote] or excludedNames[remote.Name]) == true
+end
+
+local function isBlocked(remote)
+	if not remote then return false end
+	return (blockedInstances[remote] or blockedNames[remote.Name]) == true
+end
+
+local function pushLog(remote, method, args)
+	if #logs >= 120 then table.remove(logs, 1) end
+	local callerName = "Unknown"
+	if type(getcallingscript) == "function" then
+		pcall(function()
+			local sc = getcallingscript()
+			if sc then callerName = sc:GetFullName() end
+		end)
+	end
+	table.insert(logs, {
+		remote = remote,
+		name = remote.Name,
+		path = getRemotePath(remote),
+		method = method,
+		args = args,
+		caller = callerName,
+		time = os.clock()
+	})
+	selectedRemote = remote
+	selectedMethod = method
+	selectedArgs = args or {}
+end
+
+if not env.KStudioSSpyHooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+	env.KStudioSSpyHooked = true
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+		if inSpyHook or isDestroyed or not isFromGameCaller() then
+			return oldNamecall(self, ...)
+		end
+		local method = getnamecallmethod()
+		if (method == "FireServer" or method == "InvokeServer") and (typeof(self) == "Instance") and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
+			if isExcluded(self) then return oldNamecall(self, ...) end
+			if isBlocked(self) then return nil end
+			local args = { ... }
+			inSpyHook = true
+			pcall(pushLog, self, method, args)
+			inSpyHook = false
+		end
+		return oldNamecall(self, ...)
+	end)
+end
+
+-- ScreenGui
+local gui = Instance.new("ScreenGui")
+gui.Name = "KStudioSSpyRunner"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 9999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = PlayerGui
+
+-- ปุ่มลอย K + รูป
+local floatBtn = Instance.new("TextButton")
+floatBtn.Size = UDim2.new(0, 58, 0, 58)
+floatBtn.Position = UDim2.new(0, 22, 0.5, -29)
+floatBtn.BackgroundColor3 = BG_PANEL
+floatBtn.Text = "K"
+floatBtn.TextColor3 = ACCENT
+floatBtn.Font = Enum.Font.GothamBlack
+floatBtn.TextSize = 24
+floatBtn.Visible = true
+floatBtn.Active = true
+floatBtn.ZIndex = 30
+floatBtn.Parent = gui
+Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(0, 16)
+local floatStroke = Instance.new("UIStroke", floatBtn)
+floatStroke.Color = ACCENT
+floatStroke.Thickness = 2
+
+local floatImg = Instance.new("ImageLabel")
+floatImg.Size = UDim2.new(1, 0, 1, 0)
+floatImg.BackgroundTransparency = 1
+floatImg.Image = LOGO_ASSET
+floatImg.ScaleType = Enum.ScaleType.Crop
+floatImg.ZIndex = 31
+floatImg.Parent = floatBtn
+Instance.new("UICorner", floatImg).CornerRadius = UDim.new(0, 16)
+
+local fDragging, fMoved, fStart, fPos = false, false, nil, nil
+floatBtn.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		fDragging = true; fMoved = false; fStart = input.Position; fPos = floatBtn.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if fDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local d = input.Position - fStart
+		if d.Magnitude > 6 then fMoved = true end
+		floatBtn.Position = UDim2.new(fPos.X.Scale, fPos.X.Offset + d.X, fPos.Y.Scale, fPos.Y.Offset + d.Y)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		fDragging = false
+	end
+end)
+
+-- Main Frame (พื้นเรียบไม่มีเงาจาง)
+local main = Instance.new("Frame")
+main.Size = UDim2.new(0, 620, 0, 420)
+main.Position = UDim2.new(0.5, -310, 0.5, -210)
+main.BackgroundColor3 = BG_DARK
+main.BorderSizePixel = 0
+main.ClipsDescendants = true
+main.Visible = false
+main.ZIndex = 10
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 16)
+local mainStroke = Instance.new("UIStroke", main)
+mainStroke.Color = Color3.fromRGB(38, 72, 122)
+mainStroke.Thickness = 1.5
+
+local function setWindowOpen(open)
+	isOpen = open
+	if open then
+		floatBtn.Visible = false
+		main.Visible = true
+		TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+			Size = UDim2.new(0, 620, 0, 420)
+		}):Play()
+	else
+		local tw = TweenService:Create(main, TweenInfo.new(0.16, Enum.EasingStyle.Quart, Enum.EasingDirection.In), {
+			Size = UDim2.new(0, 620, 0, 44)
+		})
+		tw:Play()
+		tw.Completed:Connect(function()
+			if not isOpen and main.Parent then
+				main.Visible = false
+				floatBtn.Visible = true
+			end
+		end)
+	end
+end
+
+floatBtn.MouseButton1Click:Connect(function()
+	if not fMoved then setWindowOpen(true) end
+end)
+
+-- Header
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 44)
+header.BackgroundColor3 = BG_PANEL
+header.BorderSizePixel = 0
+header.Active = true
+header.ClipsDescendants = true
+header.ZIndex = 14
+header.Parent = main
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 16)
+
+local headerBottomMask = Instance.new("Frame")
+headerBottomMask.Size = UDim2.new(1, 0, 0, 16)
+headerBottomMask.Position = UDim2.new(0, 0, 1, -16)
+headerBottomMask.BackgroundColor3 = BG_PANEL
+headerBottomMask.BorderSizePixel = 0
+headerBottomMask.ZIndex = 14
+headerBottomMask.Parent = header
+
+local headerLine = Instance.new("Frame")
+headerLine.Size = UDim2.new(1, 0, 0, 1)
+headerLine.Position = UDim2.new(0, 0, 1, -1)
+headerLine.BackgroundColor3 = Color3.fromRGB(32, 52, 82)
+headerLine.BorderSizePixel = 0
+headerLine.ZIndex = 15
+headerLine.Parent = header
+
+local headerIcon = Instance.new("ImageLabel")
+headerIcon.Size = UDim2.new(0, 30, 0, 30)
+headerIcon.Position = UDim2.new(0, 12, 0.5, -15)
+headerIcon.BackgroundColor3 = BG_ITEM
+headerIcon.Image = LOGO_ASSET
+headerIcon.ScaleType = Enum.ScaleType.Crop
+headerIcon.ZIndex = 16
+headerIcon.Parent = header
+Instance.new("UICorner", headerIcon).CornerRadius = UDim.new(0, 8)
+local headerIconStroke = Instance.new("UIStroke", headerIcon)
+headerIconStroke.Color = Color3.fromRGB(48, 86, 145)
+headerIconStroke.Thickness = 1
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -135, 1, 0)
+title.Position = UDim2.new(0, 50, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "K-STUDIO  |  SSpy Code Runner (TH)"
+title.TextColor3 = TEXT_MAIN
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.ZIndex = 16
+title.Parent = header
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 28, 0, 26)
+minBtn.Position = UDim2.new(1, -72, 0.5, -13)
+minBtn.BackgroundColor3 = BG_ITEM
+minBtn.Text = "-"
+minBtn.TextColor3 = TEXT_MAIN
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 15
+minBtn.ZIndex = 16
+minBtn.Parent = header
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 8)
+minBtn.MouseButton1Click:Connect(function() setWindowOpen(false) end)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 28, 0, 26)
+closeBtn.Position = UDim2.new(1, -38, 0.5, -13)
+closeBtn.BackgroundColor3 = Color3.fromRGB(220, 60, 75)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.ZIndex = 16
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+
+local dragging, dragStart, startPos = false, nil, nil
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true; dragStart = input.Position; startPos = main.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+-- Sidebar
+local sidebar = Instance.new("Frame")
+sidebar.Size = UDim2.new(0, 148, 1, -44)
+sidebar.Position = UDim2.new(0, 0, 0, 44)
+sidebar.BackgroundColor3 = BG_PANEL
+sidebar.BorderSizePixel = 0
+sidebar.ClipsDescendants = true
+sidebar.ZIndex = 14
+sidebar.Parent = main
+Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0, 16)
+
+local sideTopMask = Instance.new("Frame")
+sideTopMask.Size = UDim2.new(1, 0, 0, 16)
+sideTopMask.Position = UDim2.new(0, 0, 0, 0)
+sideTopMask.BackgroundColor3 = BG_PANEL
+sideTopMask.BorderSizePixel = 0
+sideTopMask.ZIndex = 14
+sideTopMask.Parent = sidebar
+
+local sideRightMask = Instance.new("Frame")
+sideRightMask.Size = UDim2.new(0, 16, 1, 0)
+sideRightMask.Position = UDim2.new(1, -16, 0, 0)
+sideRightMask.BackgroundColor3 = BG_PANEL
+sideRightMask.BorderSizePixel = 0
+sideRightMask.ZIndex = 14
+sideRightMask.Parent = sidebar
+
+local sideLogo = Instance.new("ImageLabel")
+sideLogo.Size = UDim2.new(1, -18, 0, 96)
+sideLogo.Position = UDim2.new(0, 9, 0, 10)
+sideLogo.BackgroundColor3 = BG_ITEM
+sideLogo.Image = LOGO_ASSET
+sideLogo.ScaleType = Enum.ScaleType.Crop
+sideLogo.ZIndex = 16
+sideLogo.Parent = sidebar
+Instance.new("UICorner", sideLogo).CornerRadius = UDim.new(0, 12)
+local sideLogoStroke = Instance.new("UIStroke", sideLogo)
+sideLogoStroke.Color = Color3.fromRGB(48, 86, 145)
+sideLogoStroke.Thickness = 1
+
+local function makeTabBtn(text, yPos)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -18, 0, 36)
+	b.Position = UDim2.new(0, 9, 0, yPos)
+	b.BackgroundColor3 = BG_ITEM
+	b.Text = text
+	b.TextColor3 = TEXT_SUB
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 12
+	b.TextXAlignment = Enum.TextXAlignment.Left
+	b.ZIndex = 16
+	b.Parent = sidebar
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 10)
+	Instance.new("UIPadding", b).PaddingLeft = UDim.new(0, 10)
+	local stroke = Instance.new("UIStroke", b)
+	stroke.Color = Color3.fromRGB(36, 56, 86)
+	stroke.Thickness = 1
+	return b
+end
+
+local tabRunnerBtn = makeTabBtn("⚡ ตัวรันโค้ด", 116)
+local tabLogsBtn = makeTabBtn("📡 บันทึกรีโมต", 158)
+local tabHistoryBtn = makeTabBtn("📁 ประวัติบันทึก", 200)
+
+-- Content Area
+local content = Instance.new("Frame")
+content.Size = UDim2.new(1, -148, 1, -44)
+content.Position = UDim2.new(0, 148, 0, 44)
+content.BackgroundTransparency = 1
+content.ZIndex = 14
+content.Parent = main
+
+-- Page 1: Runner + 12 SimpleSpy Controls (TH)
+local pageRunner = Instance.new("Frame")
+pageRunner.Size = UDim2.new(1, -22, 1, -20)
+pageRunner.Position = UDim2.new(0, 11, 0, 10)
+pageRunner.BackgroundTransparency = 1
+pageRunner.ZIndex = 15
+pageRunner.Parent = content
+
+local codeBoxFrame = Instance.new("Frame")
+codeBoxFrame.Size = UDim2.new(1, 0, 0, 96)
+codeBoxFrame.BackgroundColor3 = BG_PANEL
+codeBoxFrame.BorderSizePixel = 0
+codeBoxFrame.ZIndex = 15
+codeBoxFrame.Parent = pageRunner
+Instance.new("UICorner", codeBoxFrame).CornerRadius = UDim.new(0, 10)
+local boxStroke = Instance.new("UIStroke", codeBoxFrame)
+boxStroke.Color = Color3.fromRGB(38, 66, 106)
+boxStroke.Thickness = 1
+
+local codeBox = Instance.new("TextBox")
+codeBox.Size = UDim2.new(1, -18, 1, -12)
+codeBox.Position = UDim2.new(0, 9, 0, 6)
+codeBox.BackgroundTransparency = 1
+codeBox.ClearTextOnFocus = false
+codeBox.MultiLine = true
+codeBox.TextWrapped = true
+codeBox.TextXAlignment = Enum.TextXAlignment.Left
+codeBox.TextYAlignment = Enum.TextYAlignment.Top
+codeBox.PlaceholderText = "วางโค้ด Luau จาก SimpleSpy V3 หรือกดดึงจากแท็บบันทึกรีโมต..."
+codeBox.PlaceholderColor3 = Color3.fromRGB(95, 110, 135)
+codeBox.Text = ""
+codeBox.TextColor3 = TEXT_MAIN
+codeBox.Font = Enum.Font.Code
+codeBox.TextSize = 12
+codeBox.ZIndex = 16
+codeBox.Parent = codeBoxFrame
+
+local toggleRow = Instance.new("Frame")
+toggleRow.Size = UDim2.new(1, 0, 0, 34)
+toggleRow.Position = UDim2.new(0, 0, 0, 102)
+toggleRow.BackgroundColor3 = BG_PANEL
+toggleRow.BorderSizePixel = 0
+toggleRow.ZIndex = 15
+toggleRow.Parent = pageRunner
+Instance.new("UICorner", toggleRow).CornerRadius = UDim.new(0, 10)
+local toggleStroke = Instance.new("UIStroke", toggleRow)
+toggleStroke.Color = Color3.fromRGB(36, 56, 86)
+toggleStroke.Thickness = 1
+
+local toggleLabel = Instance.new("TextLabel")
+toggleLabel.Size = UDim2.new(1, -155, 1, 0)
+toggleLabel.Position = UDim2.new(0, 12, 0, 0)
+toggleLabel.BackgroundTransparency = 1
+toggleLabel.Text = "รันรัวๆ (Auto Run Loop)"
+toggleLabel.TextColor3 = TEXT_MAIN
+toggleLabel.Font = Enum.Font.GothamSemibold
+toggleLabel.TextSize = 12
+toggleLabel.TextXAlignment = Enum.TextXAlignment.Left
+toggleLabel.ZIndex = 16
+toggleLabel.Parent = toggleRow
+
+local delayBox = Instance.new("TextBox")
+delayBox.Size = UDim2.new(0, 64, 0, 22)
+delayBox.Position = UDim2.new(1, -128, 0.5, -11)
+delayBox.BackgroundColor3 = BG_ITEM
+delayBox.Text = tostring(runDelay)
+delayBox.TextColor3 = ACCENT
+delayBox.Font = Enum.Font.Code
+delayBox.TextSize = 12
+delayBox.ZIndex = 16
+delayBox.Parent = toggleRow
+Instance.new("UICorner", delayBox).CornerRadius = UDim.new(0, 7)
+delayBox.FocusLost:Connect(function()
+	local n = tonumber(delayBox.Text)
+	runDelay = (n and n >= 0.02) and math.clamp(n, 0.02, 60) or 0.2
+	delayBox.Text = tostring(runDelay)
+end)
+
+local switchBg = Instance.new("Frame")
+switchBg.Size = UDim2.new(0, 44, 0, 22)
+switchBg.Position = UDim2.new(1, -54, 0.5, -11)
+switchBg.BackgroundColor3 = Color3.fromRGB(40, 48, 65)
+switchBg.ZIndex = 16
+switchBg.Parent = toggleRow
+Instance.new("UICorner", switchBg).CornerRadius = UDim.new(1, 0)
+
+local switchKnob = Instance.new("Frame")
+switchKnob.Size = UDim2.new(0, 16, 0, 16)
+switchKnob.Position = UDim2.new(0, 3, 0.5, -8)
+switchKnob.BackgroundColor3 = Color3.fromRGB(235, 240, 255)
+switchKnob.ZIndex = 17
+switchKnob.Parent = switchBg
+Instance.new("UICorner", switchKnob).CornerRadius = UDim.new(1, 0)
+
+local switchHit = Instance.new("TextButton")
+switchHit.Size = UDim2.new(0, 56, 1, 0)
+switchHit.Position = UDim2.new(1, -60, 0, 0)
+switchHit.BackgroundTransparency = 1
+switchHit.Text = ""
+switchHit.ZIndex = 18
+switchHit.Parent = toggleRow
+
+local function setAutoRun(state)
+	autoRun = state
+	TweenService:Create(switchBg, TweenInfo.new(0.18), {
+		BackgroundColor3 = autoRun and ACCENT or Color3.fromRGB(40, 48, 65)
+	}):Play()
+	TweenService:Create(switchKnob, TweenInfo.new(0.18), {
+		Position = autoRun and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+	}):Play()
+end
+switchHit.MouseButton1Click:Connect(function() setAutoRun(not autoRun) end)
+
+local topActions = Instance.new("Frame")
+topActions.Size = UDim2.new(1, 0, 0, 32)
+topActions.Position = UDim2.new(0, 0, 0, 142)
+topActions.BackgroundTransparency = 1
+topActions.ZIndex = 15
+topActions.Parent = pageRunner
+
+local topGrid = Instance.new("UIGridLayout", topActions)
+topGrid.CellSize = UDim2.new(0.32, 0, 1, 0)
+topGrid.CellPadding = UDim2.new(0.02, 0, 0, 0)
+
+local function makeGridBtn(parent, text, bg)
+	local b = Instance.new("TextButton")
+	b.BackgroundColor3 = bg or BG_ITEM
+	b.Text = text
+	b.TextColor3 = TEXT_MAIN
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 11
+	b.ZIndex = 16
+	b.Parent = parent
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", b)
+	stroke.Color = Color3.fromRGB(36, 56, 86)
+	stroke.Thickness = 1
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 4, 1, -12)
+	bar.Position = UDim2.new(0, 6, 0, 6)
+	bar.BackgroundColor3 = ACCENT
+	bar.BorderSizePixel = 0
+	bar.ZIndex = 17
+	bar.Parent = b
+	Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+	return b
+end
+
+local btnCopyCode = makeGridBtn(topActions, "คัดลอกโค้ด", BG_ITEM)
+local btnRunOnce = makeGridBtn(topActions, "รันโค้ด 1 ครั้ง", Color3.fromRGB(0, 110, 210))
+local btnSaveCode = makeGridBtn(topActions, "บันทึกโค้ด", BG_ITEM)
+
+local spyGridFrame = Instance.new("Frame")
+spyGridFrame.Size = UDim2.new(1, 0, 0, 178)
+spyGridFrame.Position = UDim2.new(0, 0, 0, 182)
+spyGridFrame.BackgroundColor3 = BG_PANEL
+spyGridFrame.BorderSizePixel = 0
+spyGridFrame.ZIndex = 15
+spyGridFrame.Parent = pageRunner
+Instance.new("UICorner", spyGridFrame).CornerRadius = UDim.new(0, 10)
+local spyStroke = Instance.new("UIStroke", spyGridFrame)
+spyStroke.Color = Color3.fromRGB(36, 56, 86)
+spyStroke.Thickness = 1
+
+local spyGrid = Instance.new("UIGridLayout", spyGridFrame)
+spyGrid.CellSize = UDim2.new(0.315, 0, 0, 36)
+spyGrid.CellPadding = UDim2.new(0.015, 0, 0, 6)
+local spyPad = Instance.new("UIPadding", spyGridFrame)
+spyPad.PaddingTop = UDim.new(0, 8); spyPad.PaddingLeft = UDim.new(0, 8); spyPad.PaddingRight = UDim.new(0, 8)
+
+local btnCopyRemote = makeGridBtn(spyGridFrame, "คัดลอกรีโมต")
+local btnRunCode = makeGridBtn(spyGridFrame, "รันโค้ด")
+local btnGetScript = makeGridBtn(spyGridFrame, "ดึงสคริปต์")
+local btnFuncInfo = makeGridBtn(spyGridFrame, "ข้อมูลฟังก์ชัน")
+local btnClrLogs = makeGridBtn(spyGridFrame, "ล้างบันทึก")
+local btnExInst = makeGridBtn(spyGridFrame, "ยกเว้น (ตัวนี้)")
+local btnExName = makeGridBtn(spyGridFrame, "ยกเว้น (ชื่อนี้)")
+local btnClrBlack = makeGridBtn(spyGridFrame, "ล้างบัญชีดำ")
+local btnBlkInst = makeGridBtn(spyGridFrame, "บล็อก (ตัวนี้)")
+local btnBlkName = makeGridBtn(spyGridFrame, "บล็อก (ชื่อนี้)")
+local btnClrBlock = makeGridBtn(spyGridFrame, "ล้างบัญชีบล็อก")
+local btnClearBox = makeGridBtn(spyGridFrame, "ล้างกล่องโค้ด")
+
+-- Page 2 & 3
+local pageLogs = Instance.new("Frame")
+pageLogs.Size = UDim2.new(1, -22, 1, -20); pageLogs.Position = UDim2.new(0, 11, 0, 10); pageLogs.BackgroundTransparency = 1; pageLogs.Visible = false; pageLogs.ZIndex = 15; pageLogs.Parent = content
+local logScroll = Instance.new("ScrollingFrame")
+logScroll.Size = UDim2.new(1, 0, 1, 0); logScroll.BackgroundColor3 = BG_PANEL; logScroll.BorderSizePixel = 0; logScroll.ScrollBarThickness = 4; logScroll.CanvasSize = UDim2.new(0, 0, 0, 0); logScroll.ZIndex = 15; logScroll.Parent = pageLogs
+Instance.new("UICorner", logScroll).CornerRadius = UDim.new(0, 10)
+local logLayout = Instance.new("UIListLayout", logScroll); logLayout.Padding = UDim.new(0, 5)
+local logPad = Instance.new("UIPadding", logScroll); logPad.PaddingTop = UDim.new(0, 8); logPad.PaddingLeft = UDim.new(0, 8); logPad.PaddingRight = UDim.new(0, 8)
+
+local pageHistory = Instance.new("Frame")
+pageHistory.Size = UDim2.new(1, -22, 1, -20); pageHistory.Position = UDim2.new(0, 11, 0, 10); pageHistory.BackgroundTransparency = 1; pageHistory.Visible = false; pageHistory.ZIndex = 15; pageHistory.Parent = content
+local histScroll = Instance.new("ScrollingFrame")
+histScroll.Size = UDim2.new(1, 0, 1, 0); histScroll.BackgroundColor3 = BG_PANEL; histScroll.BorderSizePixel = 0; histScroll.ScrollBarThickness = 4; histScroll.CanvasSize = UDim2.new(0, 0, 0, 0); histScroll.ZIndex = 15; histScroll.Parent = pageHistory
+Instance.new("UICorner", histScroll).CornerRadius = UDim.new(0, 10)
+local histLayout = Instance.new("UIListLayout", histScroll); histLayout.Padding = UDim.new(0, 6)
+local histPad = Instance.new("UIPadding", histScroll); histPad.PaddingTop = UDim.new(0, 8); histPad.PaddingLeft = UDim.new(0, 8); histPad.PaddingRight = UDim.new(0, 8)
+
+local function switchTab(tab)
+	pageRunner.Visible = (tab == "runner"); pageLogs.Visible = (tab == "logs"); pageHistory.Visible = (tab == "history")
+	tabRunnerBtn.BackgroundColor3 = (tab == "runner") and Color3.fromRGB(22, 48, 86) or BG_ITEM
+	tabLogsBtn.BackgroundColor3 = (tab == "logs") and Color3.fromRGB(22, 48, 86) or BG_ITEM
+	tabHistoryBtn.BackgroundColor3 = (tab == "history") and Color3.fromRGB(22, 48, 86) or BG_ITEM
+end
+
+local function refreshLogsUI()
+	for _, c in ipairs(logScroll:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
+	for i = #logs, 1, -1 do
+		local entry = logs[i]
+		local row = Instance.new("Frame"); row.Size = UDim2.new(1, -4, 0, 36); row.BackgroundColor3 = BG_ITEM; row.ZIndex = 16; row.Parent = logScroll
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+		local lbl = Instance.new("TextLabel"); lbl.Size = UDim2.new(1, -76, 1, 0); lbl.Position = UDim2.new(0, 10, 0, 0); lbl.BackgroundTransparency = 1
+		lbl.Text = string.format("[%s] %s", entry.method, entry.name); lbl.TextColor3 = TEXT_MAIN; lbl.Font = Enum.Font.GothamSemibold; lbl.TextSize = 11; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 17; lbl.Parent = row
+		local pick = Instance.new("TextButton"); pick.Size = UDim2.new(0, 60, 0, 24); pick.Position = UDim2.new(1, -68, 0.5, -12); pick.BackgroundColor3 = ACCENT; pick.Text = "เลือก"; pick.TextColor3 = Color3.fromRGB(255, 255, 255); pick.Font = Enum.Font.GothamBold; pick.TextSize = 11; pick.ZIndex = 17; pick.Parent = row
+		Instance.new("UICorner", pick).CornerRadius = UDim.new(0, 6)
+		pick.MouseButton1Click:Connect(function()
+			selectedRemote = entry.remote; selectedMethod = entry.method; selectedArgs = entry.args
+			codeBox.Text = buildRemoteCode(entry.remote, entry.method, entry.args)
+			switchTab("runner"); notify("เลือกรีโมต: " .. entry.name)
+		end)
+	end
+	logScroll.CanvasSize = UDim2.new(0, 0, 0, #logs * 41 + 16)
+end
+
+local function refreshHistoryUI()
+	for _, c in ipairs(histScroll:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
+	for i, item in ipairs(history) do
+		local row = Instance.new("Frame"); row.Size = UDim2.new(1, -4, 0, 40); row.BackgroundColor3 = BG_ITEM; row.ZIndex = 16; row.Parent = histScroll
+		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+		local lbl = Instance.new("TextLabel"); lbl.Size = UDim2.new(1, -135, 1, 0); lbl.Position = UDim2.new(0, 10, 0, 0); lbl.BackgroundTransparency = 1
+		lbl.Text = item.name or ("โค้ด #" .. i); lbl.TextColor3 = TEXT_MAIN; lbl.Font = Enum.Font.GothamSemibold; lbl.TextSize = 11; lbl.TextTruncate = Enum.TextTruncate.AtEnd; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 17; lbl.Parent = row
+		local loadBtn = Instance.new("TextButton"); loadBtn.Size = UDim2.new(0, 56, 0, 26); loadBtn.Position = UDim2.new(1, -118, 0.5, -13); loadBtn.BackgroundColor3 = ACCENT; loadBtn.Text = "ใช้งาน"; loadBtn.TextColor3 = Color3.fromRGB(255, 255, 255); loadBtn.Font = Enum.Font.GothamBold; loadBtn.TextSize = 11; loadBtn.ZIndex = 17; loadBtn.Parent = row
+		Instance.new("UICorner", loadBtn).CornerRadius = UDim.new(0, 6)
+		loadBtn.MouseButton1Click:Connect(function() codeBox.Text = item.code or ""; switchTab("runner"); notify("โหลดโค้ดแล้ว") end)
+		local delBtn = Instance.new("TextButton"); delBtn.Size = UDim2.new(0, 48, 0, 26); delBtn.Position = UDim2.new(1, -56, 0.5, -13); delBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65); delBtn.Text = "ลบ"; delBtn.TextColor3 = Color3.fromRGB(255, 255, 255); delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 11; delBtn.ZIndex = 17; delBtn.Parent = row
+		Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 6)
+		delBtn.MouseButton1Click:Connect(function() table.remove(history, i); saveHistory(); refreshHistoryUI() end)
+	end
+	histScroll.CanvasSize = UDim2.new(0, 0, 0, #history * 46 + 16)
+end
+
+tabRunnerBtn.MouseButton1Click:Connect(function() switchTab("runner") end)
+tabLogsBtn.MouseButton1Click:Connect(function() refreshLogsUI(); switchTab("logs") end)
+tabHistoryBtn.MouseButton1Click:Connect(function() refreshHistoryUI(); switchTab("history") end)
+
+btnCopyCode.MouseButton1Click:Connect(function() safeCopy(codeBox.Text) end)
+btnRunOnce.MouseButton1Click:Connect(function() local ok, err = runLuauCode(codeBox.Text); notify(ok and "รันโค้ดสำเร็จ" or ("Error: " .. tostring(err))) end)
+btnSaveCode.MouseButton1Click:Connect(function()
+	local txt = codeBox.Text
+	if txt:match("^%s*$") then notify("กรุณาวางโค้ดก่อนบันทึก"); return end
+	table.insert(history, 1, { name = txt:gsub("[\r\n]+", " "):sub(1, 36), code = txt })
+	saveHistory(); refreshHistoryUI(); notify("บันทึกโค้ดลงประวัติแล้ว")
+end)
+
+btnCopyRemote.MouseButton1Click:Connect(function() if not selectedRemote then notify("ยังไม่ได้เลือกรีโมต"); return end; safeCopy(getRemotePath(selectedRemote)) end)
+btnRunCode.MouseButton1Click:Connect(function() local code = (codeBox.Text ~= "" and codeBox.Text) or buildRemoteCode(selectedRemote, selectedMethod, selectedArgs); local ok, err = runLuauCode(code); notify(ok and "รันรีโมตแล้ว" or ("Error: " .. tostring(err))) end)
+btnGetScript.MouseButton1Click:Connect(function()
+	local info = "Remote: " .. (selectedRemote and getRemotePath(selectedRemote) or "None")
+	if type(getcallingscript) == "function" then pcall(function() local sc = getcallingscript(); if sc then info = info .. "\nScript: " .. sc:GetFullName() end end) end
+	codeBox.Text = "-- " .. info:gsub("\n", "\n-- "); safeCopy(info)
+end)
+btnFuncInfo.MouseButton1Click:Connect(function()
+	local text = "Remote: " .. (selectedRemote and selectedRemote.Name or "None") .. " | Method: " .. tostring(selectedMethod) .. " | Args: " .. tostring(#selectedArgs)
+	codeBox.Text = "-- " .. text; notify(text)
+end)
+btnClrLogs.MouseButton1Click:Connect(function() table.clear(logs); refreshLogsUI(); notify("ล้างบันทึกแล้ว") end)
+btnExInst.MouseButton1Click:Connect(function() if selectedRemote then excludedInstances[selectedRemote] = true; notify("ยกเว้นตัวนี้แล้ว") end end)
+btnExName.MouseButton1Click:Connect(function() if selectedRemote then excludedNames[selectedRemote.Name] = true; notify("ยกเว้นชื่อนี้แล้ว") end end)
+btnClrBlack.MouseButton1Click:Connect(function() table.clear(excludedInstances); table.clear(excludedNames); notify("ล้างบัญชีดำแล้ว") end)
+btnBlkInst.MouseButton1Click:Connect(function() if selectedRemote then blockedInstances[selectedRemote] = true; notify("บล็อกตัวนี้แล้ว") end end)
+btnBlkName.MouseButton1Click:Connect(function() if selectedRemote then blockedNames[selectedRemote.Name] = true; notify("บล็อกชื่อนี้แล้ว") end end)
+btnClrBlock.MouseButton1Click:Connect(function() table.clear(blockedInstances); table.clear(blockedNames); notify("ล้างบัญชีบล็อกแล้ว") end)
+btnClearBox.MouseButton1Click:Connect(function() codeBox.Text = ""; notify("ล้างกล่องโค้ดแล้ว") end)
+
+closeBtn.MouseButton1Click:Connect(function() isDestroyed = true; autoRun = false; gui:Destroy() end)
+
+task.spawn(function()
+	local ok = pcall(function()
+		ContentProvider:PreloadAsync({ floatImg, headerIcon, sideLogo })
+	end)
+	if not ok or floatImg.IsLoaded == false then
+		floatImg.Visible = false
+		warn("[K-Studio] รูป " .. LOGO_ASSET .. " โหลดไม่ได้ในไคลเอนต์นี้ ใช้ตัวอักษร K สำรองแทน")
+	end
+end)
+
+task.spawn(function()
+	while not isDestroyed do
+		if autoRun then
+			local ok = runLuauCode(codeBox.Text)
+			if not ok then setAutoRun(false); notify("หยุด Auto Run เพราะโค้ด Error") end
+		end
+		task.wait(runDelay)
+	end
+end)
+
+switchTab("runner")
+refreshHistoryUI()
+notify("K-Studio SSpy Runner พร้อมใช้งาน (กดปุ่ม K เพื่อเปิด)")
